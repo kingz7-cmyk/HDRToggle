@@ -92,18 +92,35 @@ def find_target():
     tv = cg.CGDisplayVendorNumber(tid) & 0xFFFF
     tp = cg.CGDisplayModelNumber(tid) & 0xFFFF
     ts = cg.CGDisplaySerialNumber(tid)
-    same_model = None
+
+    found = []
     for s in services("DCPAVServiceProxy"):
         av = sky.IOAVServiceCreateWithService(None, s)
-        if not av:
-            continue
-        v, p, ser = edid_identity(av)
+        if av:
+            found.append((av, edid_identity(av)))
+
+    same_model = None
+    for av, (v, p, ser) in found:
         if v == tv and p == tp:
             if ts and ser == ts:
                 return av
             if same_model is None:
                 same_model = av
-    return same_model
+    if same_model is not None:
+        return same_model
+
+    # 兜底：EDID 匹配不上时，实际探测 VCP 0xD6，排除主屏后取第一块能响应的
+    responsive = [(av, ide) for av, ide in found if get_vcp(av, 0xD6) is not None]
+    if len(responsive) <= 1:
+        return responsive[0][0] if responsive else None
+    mid = cg.CGMainDisplayID()
+    mv, mp, ms = (cg.CGDisplayVendorNumber(mid) & 0xFFFF,
+                  cg.CGDisplayModelNumber(mid) & 0xFFFF,
+                  cg.CGDisplaySerialNumber(mid))
+    for av, (v, p, ser) in responsive:
+        if not (v == mv and p == mp and (ms == 0 or ser == ms)):
+            return av
+    return responsive[0][0]
 
 
 def get_vcp(av, feat, tries=4, delay=0.10):

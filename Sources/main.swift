@@ -54,6 +54,13 @@ struct DisplayIdentity: Equatable {
     let vendor: UInt16
     let product: UInt16
     let serial: UInt32
+
+    var key: String { "\(vendor)-\(product)-\(serial)" }
+}
+
+struct DDCCandidate {
+    let av: UnsafeMutableRawPointer
+    let identity: DisplayIdentity
 }
 
 final class MonitorDDC {
@@ -68,6 +75,14 @@ final class MonitorDDC {
     private static let vcpPower: UInt8 = 0xD6
     private static let powerOn: UInt16 = 0x01
     private static let powerOff: UInt16 = 0x04
+    private static let standby: UInt16 = 0x02
+    private static let suspend: UInt16 = 0x03
+    private static let overrideKey = "ddcTargetOverride"
+
+    /// 最近一次操作失败的原因（写日志用）
+    private(set) var lastFailure = ""
+    /// 最近一次选中的目标屏 EDID 身份
+    private(set) var lastTargetIdentity: DisplayIdentity?
 
     init() {
         if let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY) {
@@ -87,38 +102,40 @@ final class MonitorDDC {
         return DisplayIdentity(vendor: vendor, product: product, serial: serial)
     }
 
-    /// 当前要控制的屏幕：优先副屏（非主屏中按从左到右第一块），只有一块屏时就是它自己
-    static func targetDisplayID() -> UInt32? {
+    /// 所有活动显示器，按左上角 x 坐标从左到右排序
+    static func activeDisplayIDs() -> [UInt32] {
         var count: UInt32 = 0
         var ids = [UInt32](repeating: 0, count: 16)
         ids.withUnsafeMutableBufferPointer { buf in
             _ = CGGetActiveDisplayList(UInt32(buf.count), buf.baseAddress, &count)
         }
-        let active = Array(ids.prefix(Int(count))).sorted { a, b in
+        return Array(ids.prefix(Int(count))).sorted { a, b in
             CGDisplayBounds(a).origin.x < CGDisplayBounds(b).origin.x
         }
+    }
+
+    /// 自动目标：优先副屏（非主屏、从左到右第一块），只有一块屏时就是它自己
+    static func targetDisplayID() -> UInt32? {
+        let active = activeDisplayIDs()
         let main = CGMainDisplayID()
         return active.first(where: { $0 != main }) ?? active.first
     }
 
-    private static func systemIdentity(of id: UInt32) -> DisplayIdentity {
+    static func systemIdentity(of id: UInt32) -> DisplayIdentity {
         DisplayIdentity(vendor: UInt16(truncatingIfNeeded: CGDisplayVendorNumber(id)),
                         product: UInt16(truncatingIfNeeded: CGDisplayModelNumber(id)),
                         serial: CGDisplaySerialNumber(id))
     }
 
-    /// 找到目标屏幕对应的 IOAVService：用 EDID 身份与系统显示器列表匹配，不依赖品牌白名单
-    private func targetService() -> UnsafeMutableRawPointer? {
-        guard let create = createFn, readFn != nil, writeFn != nil else { return nil }
-        guard let targetID = Self.targetDisplayID() else { return nil }
-        let target = Self.systemIdentity(of: targetID)
-        guard target.vendor != 0 else { return nil }
-        guard let matching = IOServiceMatching("DCPAVServiceProxy") else { return nil }
+    /// 枚举所有 DCPAVServiceProxy 并读取各自的 EDID 身份
+    private func enumerateServices() -> [DDCCandidate] {
+        guard let create = createFn, readFn != nil, writeFn != nil else { return [] }
+        guard let matching = IOServiceMatching("DCPAVServiceProxy") else { return [] }
         var iter: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else { return nil }
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else { return [] }
         defer { IOObjectRelease(iter) }
 
-        var sameModel: UnsafeMutableRawPointer?
+        var out: [DDCCandidate] = []
         var svc = IOIteratorNext(iter)
         while svc != 0 {
             defer {
@@ -126,30 +143,119 @@ final class MonitorDDC {
                 svc = IOIteratorNext(iter)
             }
             guard let av = create(nil, svc) else { continue }
-            let id = identity(of: av)
-            if id.vendor == target.vendor && id.product == target.product {
-                if target.serial != 0 && id.serial == target.serial { return av }
-                if sameModel == nil { sameModel = av }
+            out.append(DDCCandidate(av: av, identity: identity(of: av)))
+        }
+        return out
+    }
+
+    /// 真正问一句 DDC：能回应才算支持（VCP 0xD6 或 0x10 任一有响应）
+    private func probe(_ av: UnsafeMutableRawPointer) -> Bool {
+        if getVCP(av, Self.vcpPower, tries: 2, delay: 80_000) != nil { return true }
+        return getVCP(av, 0x10, tries: 2, delay: 80_000) != nil
+    }
+
+    /// 能响应 DDC 的服务（不看品牌）：优先只收能读 VCP 0xD6 的屏；
+    /// 一台都读不到时再退而求其次，用亮度 0x10 探测可通信的屏
+    func ddcCandidates() -> [DDCCandidate] {
+        let all = enumerateServices()
+        let powerAware = all.filter { getVCP($0.av, Self.vcpPower, tries: 2, delay: 80_000) != nil }
+        if !powerAware.isEmpty { return powerAware }
+        return all.filter { probe($0.av) }
+    }
+
+    /// 选定目标屏：手动指定 > EDID 精确匹配自动目标 > 探测兜底
+    private func resolveCandidate(_ candidates: [DDCCandidate]) -> DDCCandidate? {
+        guard !candidates.isEmpty else { return nil }
+
+        // 1. 用户手动选的（Option+点击），显示器还接着就优先
+        if let saved = UserDefaults.standard.string(forKey: Self.overrideKey),
+           let hit = candidates.first(where: { $0.identity.key == saved }) {
+            lastTargetIdentity = hit.identity
+            return hit
+        }
+
+        // 2. 按 EDID 身份匹配自动目标（双屏副屏 / 单屏当前屏）
+        if let targetID = Self.targetDisplayID() {
+            let target = Self.systemIdentity(of: targetID)
+            if target.vendor != 0 {
+                if let exact = candidates.first(where: {
+                    $0.identity.vendor == target.vendor && $0.identity.product == target.product &&
+                    target.serial != 0 && $0.identity.serial == target.serial
+                }) {
+                    lastTargetIdentity = exact.identity
+                    return exact
+                }
+                if let same = candidates.first(where: {
+                    $0.identity.vendor == target.vendor && $0.identity.product == target.product
+                }) {
+                    lastTargetIdentity = same.identity
+                    return same
+                }
             }
         }
-        return sameModel
+
+        // 3. 兜底：只有一个候选就用它；否则排除主屏后选第一个能响应的
+        if candidates.count == 1 {
+            lastTargetIdentity = candidates[0].identity
+            return candidates[0]
+        }
+        let main = Self.systemIdentity(of: CGMainDisplayID())
+        if let nonMain = candidates.first(where: {
+            !($0.identity.vendor == main.vendor && $0.identity.product == main.product &&
+              (main.serial == 0 || $0.identity.serial == main.serial))
+        }) {
+            lastTargetIdentity = nonMain.identity
+            return nonMain
+        }
+        lastTargetIdentity = candidates[0].identity
+        return candidates[0]
+    }
+
+    private func targetCandidate() -> DDCCandidate? {
+        resolveCandidate(ddcCandidates())
+    }
+
+    /// Option+点击：在所有能响应 DDC 的屏幕之间轮换，并记住这次选择
+    func cycleTarget() -> DisplayIdentity? {
+        let candidates = ddcCandidates()
+        guard !candidates.isEmpty else {
+            lastFailure = "no-ddc-target"
+            return nil
+        }
+        let cur = resolveCandidate(candidates)
+        let idx = cur.flatMap { c in candidates.firstIndex(where: { $0.identity == c.identity }) } ?? -1
+        let next = candidates[(idx + 1) % candidates.count]
+        UserDefaults.standard.set(next.identity.key, forKey: Self.overrideKey)
+        lastTargetIdentity = next.identity
+        return next.identity
+    }
+
+    /// DDC/CI 回复帧校验：目的地址 0x6E、功能码一致、全部字节异或为 0x50
+    private func validReply(_ resp: [UInt8], feature: UInt8) -> Bool {
+        guard resp[0] == 0x6E, resp[4] == feature else { return false }
+        var x: UInt8 = 0
+        for i in 0..<11 { x ^= resp[i] }
+        return x == 0x50
     }
 
     private func getVCP(_ av: UnsafeMutableRawPointer, _ feature: UInt8,
-                        tries: Int = 4, delay: UInt32 = 100_000) -> UInt16? {
-        var resp = [UInt8](repeating: 0, count: 12)
+                        tries: Int = 4, delay: UInt32 = 120_000) -> UInt16? {
+        var loose: UInt16?   // 回复头与功能码对得上、但校验和不合规（个别显示器固件如此）
         for _ in 0..<tries {
             var req: [UInt8] = [0x82, 0x01, feature, 0]
             req[3] = 0x82 ^ 0x01 ^ feature
             _ = writeFn?(av, 0x37, 0x51, &req, 4)
             usleep(delay)
+            var resp = [UInt8](repeating: 0, count: 12)
             _ = readFn?(av, 0x37, 0x51, &resp, 12)
-            if resp[0] == 0x6E {
-                return UInt16(resp[8]) << 8 | UInt16(resp[9])
+            if resp[0] == 0x6E && resp[4] == feature {
+                let value = UInt16(resp[8]) << 8 | UInt16(resp[9])
+                if validReply(resp, feature: feature) { return value }
+                if loose == nil { loose = value }
             }
             usleep(delay)
         }
-        return nil
+        return loose
     }
 
     private func setVCP(_ av: UnsafeMutableRawPointer, _ feature: UInt8, _ value: UInt16) -> Bool {
@@ -159,23 +265,116 @@ final class MonitorDDC {
         return writeFn?(av, 0x37, 0x51, &data, 6) == 0
     }
 
-    /// 当前电源状态（1 = 开，其余视为待机）
+    // 有些显示器只能写不能读：按 EDID 身份在本地记住上次成功切换后的状态
+    private func stateKey(_ identity: DisplayIdentity) -> String { "ddcState.\(identity.key)" }
+
+    private func storedState(_ identity: DisplayIdentity) -> PowerState? {
+        switch UserDefaults.standard.string(forKey: stateKey(identity)) {
+        case "on":  return .on
+        case "off": return .off
+        default:    return nil
+        }
+    }
+
+    private func storeState(_ state: PowerState, _ identity: DisplayIdentity) {
+        UserDefaults.standard.set(state == .on ? "on" : "off", forKey: stateKey(identity))
+    }
+
+    /// 当前电源状态（1 = 开，其余视为待机）；读不到时回退到本地记住的状态
     func currentState() -> PowerState? {
-        guard let av = targetService(), let v = getVCP(av, Self.vcpPower) else { return nil }
-        return v == 1 ? .on : .off
+        guard let c = targetCandidate() else { return nil }
+        if let v = getVCP(c.av, Self.vcpPower) { return v == 1 ? .on : .off }
+        return storedState(c.identity)
     }
 
     /// 开/关切换；成功返回切换后的状态，失败返回 nil
     func toggle() -> PowerState? {
-        guard let av = targetService() else { return nil }
-        let cur = getVCP(av, Self.vcpPower)
-        let turnOff = (cur == 1)
-        guard setVCP(av, Self.vcpPower, turnOff ? Self.powerOff : Self.powerOn) else { return nil }
-        usleep(300_000)
-        if let v = getVCP(av, Self.vcpPower) {
-            return v == 1 ? .on : .off
+        lastFailure = ""
+        guard let c = targetCandidate() else {
+            lastFailure = "no-ddc-target"
+            return nil
         }
-        return turnOff ? .off : .on
+        let av = c.av
+        let readback = getVCP(av, Self.vcpPower)
+        let known: PowerState? = readback.map { $0 == 1 ? .on : .off } ?? storedState(c.identity)
+        let turnOff = (known ?? .on) == .on
+
+        if turnOff {
+            // 先发标准 DPMS Off 0x04；部分型号只认 Standby / Suspend，读回仍是开时依次回退
+            for value in [Self.powerOff, Self.standby, Self.suspend] {
+                guard setVCP(av, Self.vcpPower, value) else { continue }
+                usleep(450_000)
+                if let v = getVCP(av, Self.vcpPower) {
+                    if v != 1 {
+                        storeState(.off, c.identity)
+                        return .off
+                    }
+                } else {
+                    // 写入成功但显示器已不再响应读取：按已关闭处理
+                    storeState(.off, c.identity)
+                    return .off
+                }
+            }
+            lastFailure = "power-off-no-effect"
+            return nil
+        } else {
+            // 唤醒：显示器从待机恢复监听需要时间，0x01 最多重试 3 次
+            for attempt in 0..<3 {
+                guard setVCP(av, Self.vcpPower, Self.powerOn) else {
+                    usleep(300_000)
+                    continue
+                }
+                usleep(attempt == 2 ? 350_000 : 550_000)
+                if let v = getVCP(av, Self.vcpPower) {
+                    if v == 1 {
+                        storeState(.on, c.identity)
+                        return .on
+                    }
+                } else if attempt == 0 {
+                    // 写入成功但无法读回：按已打开处理
+                    storeState(.on, c.identity)
+                    return .on
+                }
+            }
+            lastFailure = "wake-no-effect"
+            return nil
+        }
+    }
+
+    /// 终端诊断：列出系统显示器、每路 DDC 服务的 EDID 与响应情况（--ddc-info）
+    static func diagnosticReport() -> String {
+        var out = "HDR Toggle · DDC 诊断 / Diagnostics\n\n"
+        let ddc = MonitorDDC()
+
+        out += "系统显示器 · System displays:\n"
+        let main = CGMainDisplayID()
+        for id in activeDisplayIDs() {
+            let s = systemIdentity(of: id)
+            out += String(format: "  - id=%u%@ vendor=0x%04X product=0x%04X serial=%u\n",
+                          id, id == main ? " (main)" : "",
+                          UInt32(s.vendor), UInt32(s.product), s.serial)
+        }
+
+        out += "\nDDC 服务 · DDC services:\n"
+        let services = ddc.enumerateServices()
+        if services.isEmpty { out += "  (none)\n" }
+        for c in services {
+            let responsive = ddc.probe(c.av)
+            let vcp = ddc.getVCP(c.av, vcpPower, tries: 2, delay: 80_000)
+            let vcpText = vcp.map { String(format: "0x%04X", UInt32($0)) } ?? "n/a"
+            out += String(format: "  - vendor=0x%04X product=0x%04X serial=%u responsive=%@ VCP_D6=%@\n",
+                          UInt32(c.identity.vendor), UInt32(c.identity.product), c.identity.serial,
+                          responsive ? "yes" : "no", vcpText)
+        }
+
+        out += "\n"
+        if let t = ddc.targetCandidate()?.identity {
+            out += String(format: "目标屏 · Target: vendor=0x%04X product=0x%04X serial=%u\n",
+                          UInt32(t.vendor), UInt32(t.product), t.serial)
+        } else {
+            out += "目标屏 · Target: 未找到可响应的 DDC 屏幕 · no responsive DDC display\n"
+        }
+        return out
     }
 }
 
@@ -190,6 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     var powerState: PowerState = .off
     var stateKnown = false
+    var targetLabel = ""
 
     var feedbackText: String?
     var feedbackGen = 0
@@ -215,7 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             b.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
-        // 图标二：屏幕电源（左键关/开副屏，右键显示器休眠）
+        // 图标二：屏幕电源（左键关/开目标屏，Option+左键切换目标屏，右键显示器休眠）
         powerItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let b = powerItem.button {
             b.target = self
@@ -228,7 +428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refresh()
         applyPowerTitle()
 
-        // 启动时读一次副屏电源状态（之后不再轮询）
+        // 启动时读一次电源状态（之后不再轮询）
         readPowerState()
 
         // 显示器插拔/分辨率变化：刷新 HDR 和电源状态
@@ -243,15 +443,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         FileHandle.standardError.write(("[" + ISO8601DateFormatter().string(from: Date()) + "] " + s + "\n").data(using: .utf8)!)
     }
 
-    /// 双屏时叫「副屏」，只有一块屏时这块屏本身就是开关对象，改叫「屏幕开关」
     var isDualDisplay: Bool { ctrl.ordered().count >= 2 }
-    var powerLabel: String { isDualDisplay ? "副屏" : "屏幕开关" }
 
     func displayName(_ id: UInt32) -> String {
         for screen in NSScreen.screens {
             if let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
                n.uint32Value == id, !screen.localizedName.isEmpty {
                 return screen.localizedName
+            }
+        }
+        return "显示器"
+    }
+
+    func displayName(for identity: DisplayIdentity) -> String {
+        let ids = ctrl.displays()
+        for id in ids {
+            let s = MonitorDDC.systemIdentity(of: id)
+            if s.vendor == identity.vendor && s.product == identity.product &&
+               (identity.serial == 0 || s.serial == 0 || s.serial == identity.serial) {
+                return displayName(id)
+            }
+        }
+        for id in ids {
+            let s = MonitorDDC.systemIdentity(of: id)
+            if s.vendor == identity.vendor && s.product == identity.product {
+                return displayName(id)
             }
         }
         return "显示器"
@@ -273,27 +489,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refresh()
     }
 
-    // 左键：副屏电源开关；右键：显示器休眠
+    // 左键：目标屏电源开关；Option+左键：切换目标屏；右键：显示器休眠
     @objc func onPowerClick() {
         if isRightClick() {
             log("right-click detected on power item")
             startSleepCountdown()
-        } else {
-            log("left-click detected on power item")
-            powerToggle()
+            return
         }
+        let ev = NSApp.currentEvent
+        if ev?.modifierFlags.contains(.option) ?? false {
+            log("option-click: cycle DDC target")
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self = self else { return }
+                let id = self.ddc.cycleTarget()
+                DispatchQueue.main.async {
+                    if let id = id {
+                        let name = self.displayName(for: id)
+                        self.targetLabel = name
+                        self.stateKnown = false
+                        self.log("DDC target switched to \(name) [\(id.key)]")
+                        self.readPowerState()
+                        self.showFeedback("已切换", seconds: 1.4)
+                    } else {
+                        self.log("no DDC target to switch to")
+                        self.showFeedback("无可选", seconds: 1.6)
+                    }
+                }
+            }
+            return
+        }
+        log("left-click detected on power item")
+        powerToggle()
     }
 
     func powerToggle() {
-        showFeedback("\(powerLabel) ⋯", seconds: 1.5)
+        let dual = isDualDisplay
+        showFeedback(dual ? "副屏 ⋯" : "⋯", seconds: 8.0)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let newState = self.ddc.toggle()
+            let failure = self.ddc.lastFailure
+            let target = self.ddc.lastTargetIdentity
             DispatchQueue.main.async {
+                if let id = target { self.targetLabel = self.displayName(for: id) }
                 if let s = newState {
                     self.setState(s)
                 } else {
-                    self.showFeedback("\(self.powerLabel) ✗", seconds: 2.0)
+                    self.log("power toggle failed: \(failure)")
+                    self.showFeedback(self.isDualDisplay ? "副屏 ✗" : "✗", seconds: 2.0)
                 }
             }
         }
@@ -360,8 +603,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func readPowerState() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
-            if let s = self.ddc.currentState() {
-                DispatchQueue.main.async { self.setState(s) }
+            let s = self.ddc.currentState()
+            let id = self.ddc.lastTargetIdentity
+            DispatchQueue.main.async {
+                if let id = id { self.targetLabel = self.displayName(for: id) }
+                if let s = s {
+                    self.setState(s)
+                } else {
+                    self.applyPowerTitle()
+                }
             }
         }
     }
@@ -374,7 +624,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applyPowerTitle()
     }
 
-    /// 短暂显示反馈文字（失败、处理中等），到时恢复为状态文字
+    /// 短暂显示反馈文字（失败、处理中等），到时恢复为状态文字 / 图标
     func showFeedback(_ text: String, seconds: Double) {
         feedbackGen += 1
         let gen = feedbackGen
@@ -389,25 +639,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applyPowerTitle() {
         guard let b = powerItem.button else { return }
+        let dual = isDualDisplay
+
         if let t = feedbackText {
             // 反馈文字用醒目颜色：出错红色，其余橙色，确保「按到了」看得见
             let color: NSColor = t.contains("✗") ? .systemRed : .systemOrange
+            b.image = nil
+            b.imagePosition = .noImage
             b.attributedTitle = NSAttributedString(string: t, attributes: [
                 .font: font,
                 .foregroundColor: color
             ])
             return
         }
-        let label = powerLabel
-        if stateKnown {
-            b.title = (powerState == .on) ? "\(label) ●" : "\(label) ○"
+
+        if dual {
+            b.image = nil
+            b.imagePosition = .noImage
+            if stateKnown {
+                b.title = (powerState == .on) ? "副屏 ●" : "副屏 ○"
+            } else {
+                b.title = "副屏"
+            }
         } else {
-            b.title = label
+            // 单屏：不显示文字，只给一个显示器图标，状态放在悬停提示里
+            b.title = ""
+            let img = NSImage(systemSymbolName: "display", accessibilityDescription: "屏幕开关")
+            img?.isTemplate = true
+            b.image = img
+            b.imagePosition = .imageOnly
         }
-        if isDualDisplay {
-            b.toolTip = "●＝开 ○＝待机\n左键：副屏开/关｜右键：两块屏休眠（2 秒倒计时，再点一次取消）"
+
+        let target = targetLabel.isEmpty ? "" : "当前控制：\(targetLabel)\n"
+        if dual {
+            b.toolTip = "\(target)●＝开 ○＝待机\n左键：副屏开/关｜Option+左键：切换控制哪块屏｜右键：两块屏休眠（2 秒倒计时，再点一次取消）"
         } else {
-            b.toolTip = "●＝开 ○＝待机\n左键：关闭/点亮这块屏幕（DDC/CI）｜右键：显示器休眠（2 秒倒计时，再点一次取消）"
+            let stateText = stateKnown ? (powerState == .on ? "开" : "待机") : "未知"
+            b.toolTip = "屏幕开关 · \(stateText)\n\(target)左键：关闭/点亮这块屏幕（DDC/CI）｜右键：显示器休眠（2 秒倒计时，再点一次取消）"
         }
     }
 
@@ -451,10 +719,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hdrItem.button?.toolTip = "未检测到屏幕"
         }
         hdrItem.button?.attributedTitle = ms
+        // 单屏 / 双屏切换时图标样式会变，顺便刷新电源图标
+        applyPowerTitle()
     }
 }
 
 // MARK: - 隐藏命令行开关（方便终端验证，不影响正常使用）
+
+if CommandLine.arguments.contains("--ddc-info") {
+    print(MonitorDDC.diagnosticReport())
+    exit(0)
+}
 
 if CommandLine.arguments.contains("--ddc-status") {
     let s = MonitorDDC().currentState()
