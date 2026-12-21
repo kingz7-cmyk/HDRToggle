@@ -43,11 +43,17 @@ final class HDRController {
     func toggle(_ id: UInt32) { _ = setFn?(id, !isOn(id)) }
 }
 
-// MARK: - 副屏 DDC/CI 电源（IOAVService，纯 Swift，不依赖 python）
+// MARK: - 显示器电源（DDC/CI，任意品牌，IOAVService，纯 Swift，不依赖 python）
 
 enum PowerState {
     case on
     case off
+}
+
+struct DisplayIdentity: Equatable {
+    let vendor: UInt16
+    let product: UInt16
+    let serial: UInt32
 }
 
 final class MonitorDDC {
@@ -59,7 +65,6 @@ final class MonitorDDC {
     private var readFn: I2CFn?
     private var writeFn: I2CFn?
 
-    private static let philipsVendor: UInt16 = 0x410C
     private static let vcpPower: UInt8 = 0xD6
     private static let powerOn: UInt16 = 0x01
     private static let powerOff: UInt16 = 0x04
@@ -72,30 +77,62 @@ final class MonitorDDC {
         }
     }
 
-    /// 找到飞利浦那台的 IOAVService（用 EDID 里的 vendor 识别，不靠端口顺序）
-    private func philipsService() -> UnsafeMutableRawPointer? {
-        guard let create = createFn, readFn != nil else { return nil }
+    /// 读取某路 DDC 服务对应显示器的 EDID 身份（厂商 / 型号 / 序列号）
+    private func identity(of av: UnsafeMutableRawPointer) -> DisplayIdentity {
+        var buf = [UInt8](repeating: 0, count: 128)
+        _ = readFn?(av, 0x50, 0, &buf, 128)
+        let vendor = UInt16(buf[8]) << 8 | UInt16(buf[9])
+        let product = UInt16(buf[11]) << 8 | UInt16(buf[10])
+        let serial = UInt32(buf[12]) | UInt32(buf[13]) << 8 | UInt32(buf[14]) << 16 | UInt32(buf[15]) << 24
+        return DisplayIdentity(vendor: vendor, product: product, serial: serial)
+    }
+
+    /// 当前要控制的屏幕：优先副屏（非主屏中按从左到右第一块），只有一块屏时就是它自己
+    static func targetDisplayID() -> UInt32? {
+        var count: UInt32 = 0
+        var ids = [UInt32](repeating: 0, count: 16)
+        ids.withUnsafeMutableBufferPointer { buf in
+            _ = CGGetActiveDisplayList(UInt32(buf.count), buf.baseAddress, &count)
+        }
+        let active = Array(ids.prefix(Int(count))).sorted { a, b in
+            CGDisplayBounds(a).origin.x < CGDisplayBounds(b).origin.x
+        }
+        let main = CGMainDisplayID()
+        return active.first(where: { $0 != main }) ?? active.first
+    }
+
+    private static func systemIdentity(of id: UInt32) -> DisplayIdentity {
+        DisplayIdentity(vendor: UInt16(truncatingIfNeeded: CGDisplayVendorNumber(id)),
+                        product: UInt16(truncatingIfNeeded: CGDisplayModelNumber(id)),
+                        serial: CGDisplaySerialNumber(id))
+    }
+
+    /// 找到目标屏幕对应的 IOAVService：用 EDID 身份与系统显示器列表匹配，不依赖品牌白名单
+    private func targetService() -> UnsafeMutableRawPointer? {
+        guard let create = createFn, readFn != nil, writeFn != nil else { return nil }
+        guard let targetID = Self.targetDisplayID() else { return nil }
+        let target = Self.systemIdentity(of: targetID)
+        guard target.vendor != 0 else { return nil }
         guard let matching = IOServiceMatching("DCPAVServiceProxy") else { return nil }
         var iter: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else { return nil }
         defer { IOObjectRelease(iter) }
 
+        var sameModel: UnsafeMutableRawPointer?
         var svc = IOIteratorNext(iter)
         while svc != 0 {
-            if let av = create(nil, svc), vendor(of: av) == Self.philipsVendor {
+            defer {
                 IOObjectRelease(svc)
-                return av
+                svc = IOIteratorNext(iter)
             }
-            IOObjectRelease(svc)
-            svc = IOIteratorNext(iter)
+            guard let av = create(nil, svc) else { continue }
+            let id = identity(of: av)
+            if id.vendor == target.vendor && id.product == target.product {
+                if target.serial != 0 && id.serial == target.serial { return av }
+                if sameModel == nil { sameModel = av }
+            }
         }
-        return nil
-    }
-
-    private func vendor(of av: UnsafeMutableRawPointer) -> UInt16 {
-        var buf = [UInt8](repeating: 0, count: 128)
-        _ = readFn?(av, 0x50, 0, &buf, 128)
-        return UInt16(buf[8]) << 8 | UInt16(buf[9])
+        return sameModel
     }
 
     private func getVCP(_ av: UnsafeMutableRawPointer, _ feature: UInt8,
@@ -124,13 +161,13 @@ final class MonitorDDC {
 
     /// 当前电源状态（1 = 开，其余视为待机）
     func currentState() -> PowerState? {
-        guard let av = philipsService(), let v = getVCP(av, Self.vcpPower) else { return nil }
+        guard let av = targetService(), let v = getVCP(av, Self.vcpPower) else { return nil }
         return v == 1 ? .on : .off
     }
 
     /// 开/关切换；成功返回切换后的状态，失败返回 nil
     func toggle() -> PowerState? {
-        guard let av = philipsService() else { return nil }
+        guard let av = targetService() else { return nil }
         let cur = getVCP(av, Self.vcpPower)
         let turnOff = (cur == 1)
         guard setVCP(av, Self.vcpPower, turnOff ? Self.powerOff : Self.powerOn) else { return nil }
@@ -206,6 +243,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         FileHandle.standardError.write(("[" + ISO8601DateFormatter().string(from: Date()) + "] " + s + "\n").data(using: .utf8)!)
     }
 
+    /// 双屏时叫「副屏」，只有一块屏时这块屏本身就是开关对象，改叫「屏幕开关」
+    var isDualDisplay: Bool { ctrl.ordered().count >= 2 }
+    var powerLabel: String { isDualDisplay ? "副屏" : "屏幕开关" }
+
+    func displayName(_ id: UInt32) -> String {
+        for screen in NSScreen.screens {
+            if let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+               n.uint32Value == id, !screen.localizedName.isEmpty {
+                return screen.localizedName
+            }
+        }
+        return "显示器"
+    }
+
     func isRightClick() -> Bool {
         let ev = NSApp.currentEvent
         return (ev?.type == .rightMouseUp) || (ev?.modifierFlags.contains(.control) ?? false)
@@ -234,7 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func powerToggle() {
-        showFeedback("副屏 ⋯", seconds: 1.5)
+        showFeedback("\(powerLabel) ⋯", seconds: 1.5)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let newState = self.ddc.toggle()
@@ -242,7 +293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let s = newState {
                     self.setState(s)
                 } else {
-                    self.showFeedback("副屏 ✗", seconds: 2.0)
+                    self.showFeedback("\(self.powerLabel) ✗", seconds: 2.0)
                 }
             }
         }
@@ -347,12 +398,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ])
             return
         }
+        let label = powerLabel
         if stateKnown {
-            b.title = (powerState == .on) ? "副屏 ●" : "副屏 ○"
+            b.title = (powerState == .on) ? "\(label) ●" : "\(label) ○"
         } else {
-            b.title = "副屏"
+            b.title = label
         }
-        b.toolTip = "●＝开 ○＝待机\n左键：副屏开/关｜右键：两块屏休眠（2 秒倒计时，再点一次取消）"
+        if isDualDisplay {
+            b.toolTip = "●＝开 ○＝待机\n左键：副屏开/关｜右键：两块屏休眠（2 秒倒计时，再点一次取消）"
+        } else {
+            b.toolTip = "●＝开 ○＝待机\n左键：关闭/点亮这块屏幕（DDC/CI）｜右键：显示器休眠（2 秒倒计时，再点一次取消）"
+        }
     }
 
     func refresh(force: Bool = false) {
@@ -385,12 +441,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ms.append(glyph(l))
             ms.append(NSAttributedString(string: " ", attributes: [.font: font]))
             ms.append(glyph(r))
-            hdrItem.button?.toolTip = "●＝开 ○＝关\n左：左屏（小米） \(l ? "开" : "关")\n右：右屏（飞利浦） \(r ? "开" : "关")\n左键切左屏 HDR｜右键切右屏 HDR"
-        } else if d.first != nil {
+            let left = displayName(d[0]), right = displayName(d[1])
+            hdrItem.button?.toolTip = "●＝开 ○＝关\n左：左屏（\(left)） \(l ? "开" : "关")\n右：右屏（\(right)） \(r ? "开" : "关")\n左键切左屏 HDR｜右键切右屏 HDR"
+        } else if let only = d.first {
             ms.append(glyph(l))
-            hdrItem.button?.toolTip = "只检测到 1 块屏幕"
+            hdrItem.button?.toolTip = "只检测到 1 块屏幕（\(displayName(only))）\nHDR \(l ? "开" : "关")\n左键或右键切换 HDR"
         } else {
             ms.append(NSAttributedString(string: "--", attributes: [.font: font]))
+            hdrItem.button?.toolTip = "未检测到屏幕"
         }
         hdrItem.button?.attributedTitle = ms
     }

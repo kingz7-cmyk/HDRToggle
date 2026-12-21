@@ -1,12 +1,12 @@
 # HDR Toggle · 双屏 HDR 与副屏控制
 
-一个常驻 macOS 菜单栏的小工具：**一键切换两块屏的 HDR，控制副屏（DDC/CI）电源开关，并让两块屏一起进入显示器休眠。**
+一个常驻 macOS 菜单栏的小工具：**一键切换两块屏的 HDR，控制副屏（DDC/CI）电源开关（只有一块屏时就是这块屏的屏幕开关），并让两块屏一起进入显示器休眠。**
 
-*A tiny menu-bar utility for macOS: **toggle HDR on each display with one click, switch the secondary monitor's power on/off over DDC/CI, and put both displays to sleep together.***
+*A tiny menu-bar utility for macOS: **toggle HDR on each display with one click, switch the secondary monitor's power on/off over DDC/CI (or your only display when there is just one), and put both displays to sleep together.***
 
-它由两个菜单栏图标组成：「HDR ● ○」和「副屏 ●」。所有状态只在点击图标或显示器插拔/切换时读取，不做后台轮询。
+它由两个菜单栏图标组成：「HDR ● ○」和「副屏 ●」（单屏时显示为「屏幕开关 ●」）。所有状态只在点击图标或显示器插拔/切换时读取，不做后台轮询。
 
-*It adds two menu-bar items — "HDR ● ○" and "副屏 ●". Status is read only on click or when displays change; there is no background polling.*
+*It adds two menu-bar items — "HDR ● ○" and "副屏 ●" (shown as "屏幕开关 ●" with a single display). Status is read only on click or when displays change; there is no background polling.*
 
 ## 功能 · Features
 
@@ -23,10 +23,12 @@
 
 ### 「副屏 ● / 副屏 ○」—— 副屏电源与显示器休眠 · Secondary display power & display sleep
 
-- ● = 副屏当前开着，○ = 当前是待机。
-  *● = secondary display is on, ○ = it is in standby.*
-- **左键点一下 → 副屏开 / 关**（DDC/CI，VCP 0xD6：关 = 0x04，开 = 0x01）。处理中显示「副屏 ⋯」；成功直接变成 ● 或 ○；失败（没找到显示器 / DDC 被关 / 线松）显示「副屏 ✗」2 秒。
-  *Left-click toggles secondary display power (DDC/CI, VCP 0xD6: off = 0x04, on = 0x01). Shows "副屏 ⋯" while working; shows "副屏 ✗" for 2 seconds on failure.*
+- 双屏时图标是「副屏 ● / 副屏 ○」；只有一块屏时图标改叫「屏幕开关 ● / 屏幕开关 ○」，这块屏本身就是开关对象。
+  *With two displays the item reads "副屏 ● / 副屏 ○"; with a single display it reads "屏幕开关 ● / 屏幕开关 ○" and controls that only display.*
+- ● = 目标屏幕当前开着，○ = 当前是待机。
+  *● = target display is on, ○ = it is in standby.*
+- **左键点一下 → 目标屏幕开 / 关**（DDC/CI，VCP 0xD6：关 = 0x04，开 = 0x01）。双屏时目标是副屏，单屏时就是当前这块屏。处理中显示「副屏 ⋯」或「屏幕开关 ⋯」；成功直接变成 ● 或 ○；失败（没找到显示器 / DDC 被关 / 线松 / 显示器不支持 DDC）显示「副屏 ✗」或「屏幕开关 ✗」2 秒。
+  *Left-click toggles the target display's power (DDC/CI, VCP 0xD6: off = 0x04, on = 0x01). The target is the secondary display when two are connected, or the only display otherwise. Shows "副屏 ⋯" / "屏幕开关 ⋯" while working; shows "副屏 ✗" / "屏幕开关 ✗" for 2 seconds on failure (not found / DDC off / loose cable / DDC unsupported).*
 - **右键点一下 → 两块屏一起「显示器休眠」**（`/usr/bin/pmset displaysleepnow`）。按下后图标立刻变橙色倒计时：休眠 2 → 休眠 1 → 休眠中，然后才真正睡下去；倒计时期间再点一下图标 = 取消（显示「已取消」）；失败（例如免密规则被删）显示红色「休眠 ✗」2 秒。动一下键盘或鼠标，屏幕就回来。
   *Right-click puts both displays to sleep (`/usr/bin/pmset displaysleepnow`). An orange countdown runs on the icon: 休眠 2 → 休眠 1 → 休眠中, then the displays actually sleep. Click again during the countdown to cancel ("已取消"). Failure (e.g. missing sudo rule) shows a red "休眠 ✗" for 2 seconds. Any keyboard/mouse input wakes them.*
 - 日志：`/tmp/hdrapp_stderr.log`，每次点击都会记一行，方便排查“到底按没按上”。
@@ -36,8 +38,8 @@
 
 - **HDR**：调用 macOS 私有 SkyLight 框架的 `CoreDisplay_Display_SetHDRModeEnabled` / `CoreDisplay_Display_IsHDRModeEnabled`，效果等同于「系统设置 → 显示器 → 高动态范围」开关。
   *HDR: calls the private SkyLight functions `CoreDisplay_Display_SetHDRModeEnabled` / `IsHDRModeEnabled` — the same switch as System Settings → Displays → High Dynamic Range.*
-- **副屏电源**：通过 SkyLight 的 `IOAVServiceCreateWithService` / `IOAVServiceReadI2C` / `IOAVServiceWriteI2C` 收发 DDC/CI 指令；用 EDID 里的厂商 ID `0x410C`（飞利浦）定位显示器，不依赖端口顺序。
-  *Secondary display power: speaks DDC/CI through SkyLight's `IOAVService*` I²C functions and locates the monitor by EDID vendor ID `0x410C` (Philips), independent of port order.*
+- **副屏 / 屏幕电源**：通过 SkyLight 的 `IOAVServiceCreateWithService` / `IOAVServiceReadI2C` / `IOAVServiceWriteI2C` 收发 DDC/CI 指令。先按屏幕排列选目标屏（优先副屏，即非主屏；只有一块屏时就是它自己），再读取每路 DDC 服务的 EDID（厂商 ID、型号 ID、序列号）与系统显示器列表匹配，不依赖端口顺序，也不限显示器品牌。
+  *Display power: speaks DDC/CI through SkyLight's `IOAVService*` I²C functions. It first picks the target display by arrangement (prefers the secondary, i.e. non-main display; with a single display it is that display), then matches each DDC service's EDID (vendor ID, product ID, serial number) against the system display list — independent of port order and not limited to any brand.*
 - **显示器休眠**：执行 `sudo -n /usr/bin/pmset displaysleepnow`，依赖 `/etc/sudoers.d/hdrtoggle` 中只针对这一条命令的免密规则。
   *Display sleep: runs `sudo -n /usr/bin/pmset displaysleepnow`, allowed without a password by a single-command rule in `/etc/sudoers.d/hdrtoggle`.*
 - 只用系统自带接口，不联网、不上报、不需要辅助功能权限。
@@ -104,11 +106,11 @@ App 包内 `Contents/Resources/` 下附带两个命令行脚本（仓库里在 `
 "/Applications/HDRToggle.app/Contents/Resources/hdr.py" on
 "/Applications/HDRToggle.app/Contents/Resources/hdr.py" toggle main
 
-# 副屏电源（DDC/CI）：toggle / on / off / status
+# 副屏 / 当前屏幕电源（DDC/CI）：toggle / on / off / status
 "/Applications/HDRToggle.app/Contents/Resources/screen_power.py" toggle
 "/Applications/HDRToggle.app/Contents/Resources/screen_power.py" status
 
-# 不启动图标也能查/切副屏电源
+# 不启动图标也能查/切副屏（单屏时是当前屏幕）电源
 "/Applications/HDRToggle.app/Contents/MacOS/HDRToggle" --ddc-status
 "/Applications/HDRToggle.app/Contents/MacOS/HDRToggle" --ddc-toggle
 ```
@@ -117,8 +119,8 @@ App 包内 `Contents/Resources/` 下附带两个命令行脚本（仓库里在 `
 
 - macOS 12 及以上 · macOS 12 or later
 - 支持 HDR 的显示器（HDR 开关才会生效）· HDR-capable displays for the HDR switch to have an effect
-- 副屏需在显示器 OSD 中打开 DDC/CI；电源控制目前按厂商 ID `0x410C`（飞利浦）识别副屏，换其他品牌需修改 `Sources/main.swift` 中的 `MonitorDDC.philipsVendor` 后重新编译
-  *DDC/CI must be enabled in the secondary monitor's OSD; power control currently identifies the monitor by Philips vendor ID `0x410C` — change `MonitorDDC.philipsVendor` in `Sources/main.swift` and rebuild for other brands*
+- 目标屏幕需在显示器 OSD 中打开 DDC/CI，且支持 VCP `0xD6` 电源指令；电源控制不限品牌，按 EDID 自动匹配副屏（单屏时匹配当前屏幕）
+  *DDC/CI must be enabled in the target monitor's OSD and the monitor must support the VCP `0xD6` power control; no brand whitelist — the target is matched by EDID (the secondary display, or the only display in a single-display setup)*
 - 右键「显示器休眠」需要 `/etc/sudoers.d/hdrtoggle` 免密规则（方式 A 会自动配置）
   *Right-click display sleep needs the `/etc/sudoers.d/hdrtoggle` rule (set up automatically by Option A)*
 - 官方 Release 是 universal binary（Apple Silicon + Intel）；自行编译同样支持两种架构
@@ -140,8 +142,8 @@ sudo rm -f /etc/sudoers.d/hdrtoggle
 
 - HDR 底层调用 macOS 私有接口；未来系统更新若导致接口失效，表现为「点图标没反应」，届时可改用第三方工具（如 BetterDisplay）。
   *HDR relies on a private macOS interface; a future OS update may break it (clicking does nothing). Third-party tools like BetterDisplay are a fallback.*
-- 副屏被物理断电（拔电源线、按电源键彻底关闭）后，DDC 就唤不回来，需要手动按显示器电源键；副屏 OSD 里 DDC/CI 需保持开启，否则左键会显示 ✗。
-  *If the secondary monitor is physically powered off, DDC cannot wake it — press its power button. Keep DDC/CI enabled in its OSD or left-click shows ✗.*
+- 目标屏幕被物理断电（拔电源线、按电源键彻底关闭）后，DDC 就唤不回来，需要手动按显示器电源键；OSD 里 DDC/CI 需保持开启。部分显示器或扩展坞不支持 DDC/CI 或 VCP `0xD6`，此时左键会显示 ✗，右键「显示器休眠」仍可用。
+  *If the target monitor is physically powered off, DDC cannot wake it — press its power button. Keep DDC/CI enabled in its OSD. Some monitors or docks do not support DDC/CI or VCP `0xD6`; left-click then shows ✗, while right-click display sleep still works.*
 - 「显示器休眠」是系统级行为，两块屏一起睡、动键鼠一起醒。
   *Display sleep is system-wide: both displays sleep together and wake on input.*
 - 应用为 ad-hoc 签名、未做 Apple 公证，首次打开需按上面的方式放行。
