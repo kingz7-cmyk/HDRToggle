@@ -9,9 +9,9 @@
     <key>CFBundleIdentifier</key>
     <string>local.zhuyi.hdrtoggle</string>
     <key>CFBundleVersion</key>
-    <string>1.0.2</string>
+    <string>1.0.3</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.2</string>
+    <string>1.0.3</string>
     <key>CFBundleExecutable</key>
     <string>HDRToggle</string>
     <key>CFBundlePackageType</key>

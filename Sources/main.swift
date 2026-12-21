@@ -154,13 +154,25 @@ final class MonitorDDC {
         return getVCP(av, 0x10, tries: 2, delay: 80_000) != nil
     }
 
+    /// 释放 enumerateServices / ddcCandidates 创建出来的 IOAVService 对象
+    static func release(_ candidates: [DDCCandidate]) {
+        for c in candidates {
+            Unmanaged<CFTypeRef>.fromOpaque(c.av).release()
+        }
+    }
+
     /// 能响应 DDC 的服务（不看品牌）：优先只收能读 VCP 0xD6 的屏；
-    /// 一台都读不到时再退而求其次，用亮度 0x10 探测可通信的屏
+    /// 一台都读不到时再退而求其次，用亮度 0x10 探测可通信的屏。
+    /// 返回的候选由调用方负责用 release(_:) 释放。
     func ddcCandidates() -> [DDCCandidate] {
         let all = enumerateServices()
         let powerAware = all.filter { getVCP($0.av, Self.vcpPower, tries: 2, delay: 80_000) != nil }
-        if !powerAware.isEmpty { return powerAware }
-        return all.filter { probe($0.av) }
+        let keep = powerAware.isEmpty ? all.filter { probe($0.av) } : powerAware
+        let keepAddrs = Set(keep.map { UInt(bitPattern: $0.av) })
+        for c in all where !keepAddrs.contains(UInt(bitPattern: c.av)) {
+            Unmanaged<CFTypeRef>.fromOpaque(c.av).release()
+        }
+        return keep
     }
 
     /// 选定目标屏：手动指定 > EDID 精确匹配自动目标 > 探测兜底
@@ -211,15 +223,13 @@ final class MonitorDDC {
         return candidates[0]
     }
 
-    private func targetCandidate() -> DDCCandidate? {
-        resolveCandidate(ddcCandidates())
-    }
-
     /// Option+点击：在所有能响应 DDC 的屏幕之间轮换，并记住这次选择
     func cycleTarget() -> DisplayIdentity? {
         let candidates = ddcCandidates()
+        defer { Self.release(candidates) }
         guard !candidates.isEmpty else {
             lastFailure = "no-ddc-target"
+            lastTargetIdentity = nil
             return nil
         }
         let cur = resolveCandidate(candidates)
@@ -282,7 +292,12 @@ final class MonitorDDC {
 
     /// 当前电源状态（1 = 开，其余视为待机）；读不到时回退到本地记住的状态
     func currentState() -> PowerState? {
-        guard let c = targetCandidate() else { return nil }
+        let candidates = ddcCandidates()
+        defer { Self.release(candidates) }
+        guard let c = resolveCandidate(candidates) else {
+            lastTargetIdentity = nil
+            return nil
+        }
         if let v = getVCP(c.av, Self.vcpPower) { return v == 1 ? .on : .off }
         return storedState(c.identity)
     }
@@ -290,8 +305,11 @@ final class MonitorDDC {
     /// 开/关切换；成功返回切换后的状态，失败返回 nil
     func toggle() -> PowerState? {
         lastFailure = ""
-        guard let c = targetCandidate() else {
+        let candidates = ddcCandidates()
+        defer { Self.release(candidates) }
+        guard let c = resolveCandidate(candidates) else {
             lastFailure = "no-ddc-target"
+            lastTargetIdentity = nil
             return nil
         }
         let av = c.av
@@ -357,6 +375,7 @@ final class MonitorDDC {
 
         out += "\nDDC 服务 · DDC services:\n"
         let services = ddc.enumerateServices()
+        defer { Self.release(services) }
         if services.isEmpty { out += "  (none)\n" }
         for c in services {
             let responsive = ddc.probe(c.av)
@@ -368,7 +387,9 @@ final class MonitorDDC {
         }
 
         out += "\n"
-        if let t = ddc.targetCandidate()?.identity {
+        let candidates = ddc.ddcCandidates()
+        defer { Self.release(candidates) }
+        if let t = ddc.resolveCandidate(candidates)?.identity {
             out += String(format: "目标屏 · Target: vendor=0x%04X product=0x%04X serial=%u\n",
                           UInt32(t.vendor), UInt32(t.product), t.serial)
         } else {
@@ -390,6 +411,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var powerState: PowerState = .off
     var stateKnown = false
     var targetLabel = ""
+
+    // 所有 DDC 读写都走同一条串行队列；用户操作再加互斥，避免连点造成指令交错
+    let ddcQueue = DispatchQueue(label: "local.zhuyi.hdrtoggle.ddc", qos: .userInitiated)
+    var ddcBusy = false
 
     var feedbackText: String?
     var feedbackGen = 0
@@ -498,11 +523,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let ev = NSApp.currentEvent
         if ev?.modifierFlags.contains(.option) ?? false {
+            if ddcBusy {
+                log("option-click ignored: DDC busy")
+                showFeedback("请稍候", seconds: 1.0)
+                return
+            }
+            ddcBusy = true
             log("option-click: cycle DDC target")
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            ddcQueue.async { [weak self] in
                 guard let self = self else { return }
                 let id = self.ddc.cycleTarget()
                 DispatchQueue.main.async {
+                    self.ddcBusy = false
                     if let id = id {
                         let name = self.displayName(for: id)
                         self.targetLabel = name
@@ -511,6 +543,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.readPowerState()
                         self.showFeedback("已切换", seconds: 1.4)
                     } else {
+                        self.targetLabel = ""
+                        self.stateKnown = false
+                        self.applyPowerTitle()
                         self.log("no DDC target to switch to")
                         self.showFeedback("无可选", seconds: 1.6)
                     }
@@ -523,18 +558,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func powerToggle() {
+        if ddcBusy {
+            log("left-click ignored: DDC busy")
+            return
+        }
+        ddcBusy = true
         let dual = isDualDisplay
         showFeedback(dual ? "副屏 ⋯" : "⋯", seconds: 8.0)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        ddcQueue.async { [weak self] in
             guard let self = self else { return }
             let newState = self.ddc.toggle()
             let failure = self.ddc.lastFailure
             let target = self.ddc.lastTargetIdentity
             DispatchQueue.main.async {
-                if let id = target { self.targetLabel = self.displayName(for: id) }
+                self.ddcBusy = false
+                if let id = target {
+                    self.targetLabel = self.displayName(for: id)
+                } else {
+                    self.targetLabel = ""
+                }
                 if let s = newState {
                     self.setState(s)
                 } else {
+                    if target == nil { self.stateKnown = false }
                     self.log("power toggle failed: \(failure)")
                     self.showFeedback(self.isDualDisplay ? "副屏 ✗" : "✗", seconds: 2.0)
                 }
@@ -601,15 +647,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func readPowerState() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        ddcQueue.async { [weak self] in
             guard let self = self else { return }
             let s = self.ddc.currentState()
             let id = self.ddc.lastTargetIdentity
             DispatchQueue.main.async {
-                if let id = id { self.targetLabel = self.displayName(for: id) }
+                if let id = id {
+                    self.targetLabel = self.displayName(for: id)
+                } else {
+                    self.targetLabel = ""
+                }
                 if let s = s {
                     self.setState(s)
                 } else {
+                    // 目标被拔掉 / 读不到状态：清掉旧状态，避免悬停提示显示过期信息
+                    self.stateKnown = false
                     self.applyPowerTitle()
                 }
             }
@@ -663,11 +715,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         } else {
             // 单屏：不显示文字，只给一个显示器图标，状态放在悬停提示里
-            b.title = ""
-            let img = NSImage(systemSymbolName: "display", accessibilityDescription: "屏幕开关")
-            img?.isTemplate = true
-            b.image = img
-            b.imagePosition = .imageOnly
+            if let img = NSImage(systemSymbolName: "display", accessibilityDescription: "屏幕开关") {
+                img.isTemplate = true
+                b.title = ""
+                b.image = img
+                b.imagePosition = .imageOnly
+            } else {
+                // 极少数系统取不到 SF Symbol 时退回一个符号字符，避免状态栏空白
+                b.image = nil
+                b.imagePosition = .noImage
+                b.title = "▭"
+                b.font = font
+            }
         }
 
         let target = targetLabel.isEmpty ? "" : "当前控制：\(targetLabel)\n"
