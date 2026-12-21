@@ -1,0 +1,9 @@
+build/
+dist/
+*.zip
+.DS_Store
+._*
+.__*
+**/._*
+**/.__*
+xcuserdata/

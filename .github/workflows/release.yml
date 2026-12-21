@@ -1,0 +1,30 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: 编译通用二进制 · Build universal binary
+        run: UNIVERSAL=1 ./scripts/build-app.sh
+      - name: 打包 · Package
+        run: |
+          mkdir -p dist/HDRToggle
+          ditto build/HDRToggle.app dist/HDRToggle/HDRToggle.app
+          install -m 755 scripts/install.command dist/HDRToggle/install.command
+          find dist -name '._*' -delete
+          find dist -name '.__*' -delete
+          (cd dist && ditto -c -k --keepParent HDRToggle HDRToggle.zip)
+          unzip -l dist/HDRToggle.zip | head -20
+      - name: 发布 · Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/HDRToggle.zip
+          generate_release_notes: true

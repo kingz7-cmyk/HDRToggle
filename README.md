@@ -1,0 +1,154 @@
+# HDR Toggle · 双屏 HDR 与副屏控制
+
+一个常驻 macOS 菜单栏的小工具：**一键切换两块屏的 HDR，控制副屏（DDC/CI）电源开关，并让两块屏一起进入显示器休眠。**
+
+*A tiny menu-bar utility for macOS: **toggle HDR on each display with one click, switch the secondary monitor's power on/off over DDC/CI, and put both displays to sleep together.***
+
+它由两个菜单栏图标组成：「HDR ● ○」和「副屏 ●」。所有状态只在点击图标或显示器插拔/切换时读取，不做后台轮询。
+
+*It adds two menu-bar items — "HDR ● ○" and "副屏 ●". Status is read only on click or when displays change; there is no background polling.*
+
+## 功能 · Features
+
+### 「HDR ● ○」—— 双屏 HDR 开关 · HDR icon
+
+- 左边圆点 = 左屏，右边圆点 = 右屏（按屏幕位置从左到右排序）；● 绿色 = 开，○ 灰色 = 关。
+  *Left dot = left display, right dot = right display (sorted left to right); ● green = on, ○ gray = off.*
+- **左键点一下 → 切换左屏 HDR；右键点一下 → 切换右屏 HDR。** 只检测到一块屏时，左键/右键都切换这块屏。
+  *Left-click toggles HDR on the left display; right-click toggles it on the right display. With a single display, either click toggles that one.*
+- 鼠标悬停可看到两块屏分别是开还是关。
+  *Hover to see the HDR state of both displays.*
+- 不后台轮询：只在点击图标、或插拔/切换显示器时才读取状态。
+  *No background polling: state is read only on click or when displays are attached/changed.*
+
+### 「副屏 ● / 副屏 ○」—— 副屏电源与显示器休眠 · Secondary display power & display sleep
+
+- ● = 副屏当前开着，○ = 当前是待机。
+  *● = secondary display is on, ○ = it is in standby.*
+- **左键点一下 → 副屏开 / 关**（DDC/CI，VCP 0xD6：关 = 0x04，开 = 0x01）。处理中显示「副屏 ⋯」；成功直接变成 ● 或 ○；失败（没找到显示器 / DDC 被关 / 线松）显示「副屏 ✗」2 秒。
+  *Left-click toggles secondary display power (DDC/CI, VCP 0xD6: off = 0x04, on = 0x01). Shows "副屏 ⋯" while working; shows "副屏 ✗" for 2 seconds on failure.*
+- **右键点一下 → 两块屏一起「显示器休眠」**（`/usr/bin/pmset displaysleepnow`）。按下后图标立刻变橙色倒计时：休眠 2 → 休眠 1 → 休眠中，然后才真正睡下去；倒计时期间再点一下图标 = 取消（显示「已取消」）；失败（例如免密规则被删）显示红色「休眠 ✗」2 秒。动一下键盘或鼠标，屏幕就回来。
+  *Right-click puts both displays to sleep (`/usr/bin/pmset displaysleepnow`). An orange countdown runs on the icon: 休眠 2 → 休眠 1 → 休眠中, then the displays actually sleep. Click again during the countdown to cancel ("已取消"). Failure (e.g. missing sudo rule) shows a red "休眠 ✗" for 2 seconds. Any keyboard/mouse input wakes them.*
+- 日志：`/tmp/hdrapp_stderr.log`，每次点击都会记一行，方便排查“到底按没按上”。
+  *Log: `/tmp/hdrapp_stderr.log` — one line per click for troubleshooting.*
+
+## 工作原理 · How it works
+
+- **HDR**：调用 macOS 私有 SkyLight 框架的 `CoreDisplay_Display_SetHDRModeEnabled` / `CoreDisplay_Display_IsHDRModeEnabled`，效果等同于「系统设置 → 显示器 → 高动态范围」开关。
+  *HDR: calls the private SkyLight functions `CoreDisplay_Display_SetHDRModeEnabled` / `IsHDRModeEnabled` — the same switch as System Settings → Displays → High Dynamic Range.*
+- **副屏电源**：通过 SkyLight 的 `IOAVServiceCreateWithService` / `IOAVServiceReadI2C` / `IOAVServiceWriteI2C` 收发 DDC/CI 指令；用 EDID 里的厂商 ID `0x410C`（飞利浦）定位显示器，不依赖端口顺序。
+  *Secondary display power: speaks DDC/CI through SkyLight's `IOAVService*` I²C functions and locates the monitor by EDID vendor ID `0x410C` (Philips), independent of port order.*
+- **显示器休眠**：执行 `sudo -n /usr/bin/pmset displaysleepnow`，依赖 `/etc/sudoers.d/hdrtoggle` 中只针对这一条命令的免密规则。
+  *Display sleep: runs `sudo -n /usr/bin/pmset displaysleepnow`, allowed without a password by a single-command rule in `/etc/sudoers.d/hdrtoggle`.*
+- 只用系统自带接口，不联网、不上报、不需要辅助功能权限。
+  *Uses only built-in system interfaces — no network, no telemetry, no Accessibility permission.*
+
+## 安装 · Installation
+
+Release 里的 `HDRToggle.zip` 解压后是一个 `HDRToggle` 文件夹，里面是 `HDRToggle.app` 和 `install.command`。
+
+*The `HDRToggle.zip` release unzips into a `HDRToggle` folder containing `HDRToggle.app` and `install.command`.*
+
+### 方式 A：双击脚本一键安装（推荐）· Option A: One-click installer script (recommended)
+
+1. 解压 `HDRToggle.zip` 后，双击 `install.command`。
+   *Unzip `HDRToggle.zip`, then double-click `install.command`.*
+2. **弹出来的终端窗口是什么？** 不是让你敲命令，它只是安装进度显示。脚本会依次完成：退出旧版本 → 把 `HDRToggle.app` 装进 `/Applications`（没有写入权限时自动改到 `~/Applications`）→ 清除隔离属性并重新 ad-hoc 签名 → 写入开机自启配置（`~/Library/LaunchAgents/local.zhuyi.hdrtoggle.plist`，带 KeepAlive）→ 配置「显示器休眠」免密规则 → 启动应用。看到「✅ 安装完成」后按任意键关闭窗口即可。
+   *What is that Terminal window? It's just a progress display — you don't type commands. It quits any old copy, installs `HDRToggle.app` into `/Applications` (or `~/Applications`), clears quarantine and re-signs, writes the launch-at-login LaunchAgent (with KeepAlive), sets up the display-sleep sudo rule, and starts the app. Press any key when you see "✅ 安装完成".*
+3. **唯一需要输入密码的一步**：写入 `/etc/sudoers.d/hdrtoggle` 时，系统会提示输入一次管理员密码。这条规则只允许免密执行 `/usr/bin/pmset displaysleepnow` 这一条命令，用于右键「显示器休眠」。
+   *The only password prompt: writing `/etc/sudoers.d/hdrtoggle` asks for your admin password once. That rule only allows `/usr/bin/pmset displaysleepnow` without a password, for the right-click "display sleep" shortcut.*
+4. **如果 `install.command` 被拦截**（提示「无法打开，因为来自身份不明的开发者」或「无法验证开发者」）：
+   - **macOS 13 / 14**：在 `install.command` 上**右键 → 打开**，弹窗里再点「打开」；
+   - **macOS 15 及以上**：如果右键打不开，去 **系统设置 → 隐私与安全性**，拉到页面底部找到被阻止的提示，点「仍要打开」，然后重新双击 `install.command`；
+   - 也可以在终端里执行 `chmod +x install.command && xattr -d com.apple.quarantine install.command` 后重试。
+   *If `install.command` is blocked ("unidentified developer"): right-click → Open (then Open again) on macOS 13/14; on macOS 15+ use System Settings → Privacy & Security → Open Anyway; or run `chmod +x install.command && xattr -d com.apple.quarantine install.command` in Terminal.*
+5. 如果窗口提示找不到 `HDRToggle.app`，说明解压不完整，或 `install.command` 和 `HDRToggle.app` 不在同一个文件夹里——请把 zip 整个重新解压一次，不要在压缩包预览里直接双击运行。
+   *If it says `HDRToggle.app` not found, re-extract the whole zip; both files must sit in the same folder.*
+
+### 方式 B：手动安装 · Option B: Manual install
+
+1. 把 `HDRToggle.app` 拖进「应用程序」（`/Applications`）。
+   *Drag `HDRToggle.app` into `/Applications`.*
+2. 首次打开会被 Gatekeeper 拦截（应用是 ad-hoc 签名，未做 Apple 公证）：
+   - **macOS 13 / 14**：在应用上**右键 → 打开**，弹窗里再点「打开」；
+   - **macOS 15 及以上**：打开 **系统设置 → 隐私与安全性**，拉到页面底部找到被阻止的提示，点「仍要打开」，按提示验证指纹或密码；
+   - 或者执行：`xattr -d com.apple.quarantine /Applications/HDRToggle.app`。
+   *First launch is blocked by Gatekeeper (ad-hoc signed, not notarized): right-click → Open on macOS 13/14; on macOS 15+ use System Settings → Privacy & Security → Open Anyway; or run `xattr -d com.apple.quarantine /Applications/HDRToggle.app`.*
+3. 手动安装**不会**配置开机自启和 KeepAlive，右键「显示器休眠」也会因为缺少免密规则而显示「休眠 ✗」。需要的话执行一次：
+
+```bash
+echo "$USER ALL=(root) NOPASSWD: /usr/bin/pmset displaysleepnow" | sudo tee /etc/sudoers.d/hdrtoggle >/dev/null
+sudo chmod 440 /etc/sudoers.d/hdrtoggle
+```
+
+*Manual install doesn't set up launch at login, KeepAlive or the sudo rule (right-click sleep will show "休眠 ✗"). Run the two commands above once if you want display sleep to work.*
+
+### 方式 C：源码编译安装 · Option C: Build from source
+
+```bash
+git clone https://github.com/kingz7-cmyk/HDRToggle.git
+cd HDRToggle
+make install      # 编译并运行安装脚本 · build and run the installer
+make app          # 只编译，产物在 build/HDRToggle.app · build only
+```
+
+## 命令行脚本 · CLI scripts
+
+App 包内 `Contents/Resources/` 下附带两个命令行脚本（仓库里在 `scripts/`），终端可选使用：
+
+*Two CLI helpers ship inside the app bundle at `Contents/Resources/` (and in `scripts/` in the repo):*
+
+```bash
+# HDR：status / on / off / toggle，目标可省略（all），也可用 main / 0 / 1
+"/Applications/HDRToggle.app/Contents/Resources/hdr.py" status
+"/Applications/HDRToggle.app/Contents/Resources/hdr.py" on
+"/Applications/HDRToggle.app/Contents/Resources/hdr.py" toggle main
+
+# 副屏电源（DDC/CI）：toggle / on / off / status
+"/Applications/HDRToggle.app/Contents/Resources/screen_power.py" toggle
+"/Applications/HDRToggle.app/Contents/Resources/screen_power.py" status
+
+# 不启动图标也能查/切副屏电源
+"/Applications/HDRToggle.app/Contents/MacOS/HDRToggle" --ddc-status
+"/Applications/HDRToggle.app/Contents/MacOS/HDRToggle" --ddc-toggle
+```
+
+## 系统要求与前提 · Requirements
+
+- macOS 12 及以上 · macOS 12 or later
+- 支持 HDR 的显示器（HDR 开关才会生效）· HDR-capable displays for the HDR switch to have an effect
+- 副屏需在显示器 OSD 中打开 DDC/CI；电源控制目前按厂商 ID `0x410C`（飞利浦）识别副屏，换其他品牌需修改 `Sources/main.swift` 中的 `MonitorDDC.philipsVendor` 后重新编译
+  *DDC/CI must be enabled in the secondary monitor's OSD; power control currently identifies the monitor by Philips vendor ID `0x410C` — change `MonitorDDC.philipsVendor` in `Sources/main.swift` and rebuild for other brands*
+- 右键「显示器休眠」需要 `/etc/sudoers.d/hdrtoggle` 免密规则（方式 A 会自动配置）
+  *Right-click display sleep needs the `/etc/sudoers.d/hdrtoggle` rule (set up automatically by Option A)*
+- 官方 Release 是 universal binary（Apple Silicon + Intel）；自行编译同样支持两种架构
+  *Official releases are universal binaries (Apple Silicon + Intel); building from source supports both architectures too*
+
+## 卸载 · Uninstall
+
+```bash
+# 1. 停止并移除菜单栏图标 · Stop and remove the menu-bar items
+launchctl bootout gui/$(id -u)/local.zhuyi.hdrtoggle
+
+# 2. 删除应用、自启项、免密规则 · Remove app, login item and sudo rule
+rm -rf /Applications/HDRToggle.app   # 装到用户目录时是 ~/Applications/HDRToggle.app
+rm -f ~/Library/LaunchAgents/local.zhuyi.hdrtoggle.plist
+sudo rm -f /etc/sudoers.d/hdrtoggle
+```
+
+## 已知限制 · Known limits
+
+- HDR 底层调用 macOS 私有接口；未来系统更新若导致接口失效，表现为「点图标没反应」，届时可改用第三方工具（如 BetterDisplay）。
+  *HDR relies on a private macOS interface; a future OS update may break it (clicking does nothing). Third-party tools like BetterDisplay are a fallback.*
+- 副屏被物理断电（拔电源线、按电源键彻底关闭）后，DDC 就唤不回来，需要手动按显示器电源键；副屏 OSD 里 DDC/CI 需保持开启，否则左键会显示 ✗。
+  *If the secondary monitor is physically powered off, DDC cannot wake it — press its power button. Keep DDC/CI enabled in its OSD or left-click shows ✗.*
+- 「显示器休眠」是系统级行为，两块屏一起睡、动键鼠一起醒。
+  *Display sleep is system-wide: both displays sleep together and wake on input.*
+- 应用为 ad-hoc 签名、未做 Apple 公证，首次打开需按上面的方式放行。
+  *The app is ad-hoc signed and not notarized; allow it on first launch as described above.*
+- 没有后台轮询；HDR / 电源状态只在点击图标或显示器变化时更新。
+  *No background polling; HDR and power state refresh only on click or display changes.*
+
+## License · 许可证
+
+[MIT](LICENSE)
