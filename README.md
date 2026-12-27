@@ -98,6 +98,31 @@ make install      # 编译并运行安装脚本 · build and run the installer
 make app          # 只编译，产物在 build/HDRToggle.app · build only
 ```
 
+### App 图标 · App icon
+
+图标同样由脚本画：
+
+```bash
+swift scripts/make-icon.swift hdr /tmp/icon.png   # 1024×1024 PNG
+```
+
+一张**日落画面**：深紫天空压到橙红、再压到金，太阳落在地平线上，下半被远山剪影吞掉一截，水面拖出一道倒影。中缝一根白线，线上一个白色圆拉手。
+
+<p align="center">
+  <img src="docs/icon-hdr.png" width="160" alt="HDR Toggle 图标 · App icon">
+</p>
+
+- **不做显示器**。屏幕里再写字，16px 下必然糊成一团；"一边灰一边艳"本身就是 HDR 的通用语言，不需要翻译。
+- **左半去饱和到 0.28，不是 0**。0 是死灰，像没信号；0.6 以上左右几乎同色，32px 下只剩中间一个白点。0.28 是"还看得出是彩色照片、但明显比右边闷"的平衡点——这个数是在 32px 下实测定的，不是按大图好看定的。
+- 左右两半的**明度完全相同**，唯一的差别是色度；所以小尺寸下的可辨性是硬约束。改这个数必须回到 32px 重新验。
+- 拉手放在天空区，别压在太阳上（会变成一个光环，太阳就白画了）。
+- 倒影用 `beginTransparencyLayer` + `destinationIn` 做双向羽化：竖向渐变给出衰减、横向渐变乘上去裁边。**叠横条会在重叠处加倍，必出梯田；用椭圆当形状会露出两侧弧线**，两条路都不通。
+- 脚本里有确定性伪随机 `hsh(i, k)`：左右两半各画一遍，随机数必须一致，否则两边的波纹对不上。
+
+`Resources/AppIcon.icns` 与 `CFBundleIconFile` 的接线方式同 SleepGuard。
+
+> **编译时必须指定 `-target`。** 不给的话 `swiftc` 拿 SDK 当前版本当 `minos`，可能编出 `minos` 高于用户系统版本的二进制。dyld 照样能加载、程序照常运行，但 LaunchServices 会判定「与系统不兼容」，在 Dock / Finder 里显示带禁止标记的占位图标。`scripts/build-app.sh` 已固定为 `-target $(uname -m)-apple-macos12.0`。
+
 ## 命令行脚本 · CLI scripts
 
 App 包内 `Contents/Resources/` 下附带两个命令行脚本（仓库里在 `scripts/`），终端可选使用：
